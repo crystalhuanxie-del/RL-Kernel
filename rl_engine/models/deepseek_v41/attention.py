@@ -7,10 +7,9 @@ Indexer selection is discrete, as in the released inference implementation.
 
 import math
 import torch
-import torch.nn.functional as F
 
 from rl_engine.backends.rocm.attention.native_sparse import NativeSparseAttention
-from rl_engine.backends.rocm.attention.v41_topk import stable_topk
+from rl_engine.backends.rocm.attention.v41_topk import candidate_block_ids, stable_topk
 from rl_engine.backends.rocm.attention.v41_transforms import fp4_roundtrip, fp8_roundtrip, rotary
 from rl_engine.backends.rocm.norm.v41_rmsnorm import rmsnorm
 from .compressor import Compressor
@@ -48,19 +47,11 @@ def frequencies(config, ratio, positions, batch):
 
 def candidate_blocks(scores, lengths, topk, block):
     width = scores.shape[-1]
-    blocks = (
-        F.pad(scores, (0, -width % block), value=-torch.inf).unflatten(-1, (-1, block)).amax(-1)
-    )
-    last = (lengths - 1) // block
-    blocks = blocks.masked_fill(
-        torch.arange(blocks.shape[-1], device=scores.device) == last, torch.inf
-    )
-    picked = stable_topk(blocks, min(topk, blocks.shape[-1]))
+    picked = candidate_block_ids(scores, lengths, topk, block)
+    count = -(-width // block)
     return (
-        torch.zeros(
-            (*blocks.shape[:-1], blocks.shape[-1] + 1), device=scores.device, dtype=torch.bool
-        )
-        .scatter_(-1, torch.where(picked < 0, blocks.shape[-1], picked).long(), True)[..., :-1]
+        torch.zeros((*scores.shape[:-1], count + 1), device=scores.device, dtype=torch.bool)
+        .scatter_(-1, torch.where(picked < 0, count, picked).long(), True)[..., :-1]
         .repeat_interleave(block, -1)[..., :width]
     )
 

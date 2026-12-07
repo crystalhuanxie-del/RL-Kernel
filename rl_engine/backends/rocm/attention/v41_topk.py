@@ -2,6 +2,7 @@
 """V4.1 Indexer selection on the item 17 stable Top-K kernel; ties go to the smaller column."""
 
 import torch
+import torch.nn.functional as F
 import triton
 
 from .indexer_topk import TritonIndexerTopKBackend
@@ -22,6 +23,20 @@ def stable_topk(scores, k):
         with torch.cuda.device(flat.device):
             backend = _backends[flat.device] = TritonIndexerTopKBackend()
     lengths = torch.full((flat.shape[0],), width, dtype=torch.int32, device=flat.device)
-    picked = backend.select(flat, lengths, triton.next_power_of_2(k))[:, :k]
+    # tl.topk does not compile for k=1.
+    picked = backend.select(flat, lengths, max(2, triton.next_power_of_2(k)))[:, :k]
     picked = torch.where(picked < 0, width, picked).sort(-1).values
     return torch.where(picked == width, -1, picked).reshape(*lead, k)
+
+
+def candidate_block_ids(scores, lengths, topk, block):
+    """Blocks ranked by their best score with the newest visible block pinned; stable_topk order."""
+    width = scores.shape[-1]
+    blocks = (
+        F.pad(scores, (0, -width % block), value=-torch.inf).unflatten(-1, (-1, block)).amax(-1)
+    )
+    last = (torch.as_tensor(lengths, device=scores.device) - 1) // block
+    blocks = blocks.masked_fill(
+        torch.arange(blocks.shape[-1], device=scores.device) == last, torch.inf
+    )
+    return stable_topk(blocks, min(topk, blocks.shape[-1]))
