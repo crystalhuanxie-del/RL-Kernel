@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from rl_engine.backends.rocm.attention.native_sparse import NativeSparseAttention
+from rl_engine.backends.rocm.attention.v41_topk import stable_topk
 from rl_engine.backends.rocm.attention.v41_transforms import fp4_roundtrip, fp8_roundtrip, rotary
 from rl_engine.backends.rocm.norm.v41_rmsnorm import rmsnorm
 from .compressor import Compressor
@@ -54,10 +55,12 @@ def candidate_blocks(scores, lengths, topk, block):
     blocks = blocks.masked_fill(
         torch.arange(blocks.shape[-1], device=scores.device) == last, torch.inf
     )
-    values, indices = blocks.topk(min(topk, blocks.shape[-1]), dim=-1)
+    picked = stable_topk(blocks, min(topk, blocks.shape[-1]))
     return (
-        torch.zeros_like(blocks, dtype=torch.bool)
-        .scatter_(-1, indices, values > -torch.inf)
+        torch.zeros(
+            (*blocks.shape[:-1], blocks.shape[-1] + 1), device=scores.device, dtype=torch.bool
+        )
+        .scatter_(-1, torch.where(picked < 0, blocks.shape[-1], picked).long(), True)[..., :-1]
         .repeat_interleave(block, -1)[..., :width]
     )
 
@@ -242,12 +245,8 @@ class Attention(torch.nn.Module):
                         if state.get("candidates", (None,))[0] != p.candidate_source_layer_id:
                             raise RuntimeError("missing original candidate source")
                         score = score.masked_fill(~state["candidates"][1], -torch.inf)
-                    picked = (
-                        score.topk(min(t["index_topk"], count), dim=-1, sorted=False)
-                        .indices.sort(-1)
-                        .values
-                    )
-                    ci = torch.where(picked < lengths, picked + kv.shape[1], -1).int()
+                    picked = stable_topk(score, min(t["index_topk"], count))
+                    ci = torch.where(picked >= 0, picked + kv.shape[1], -1).int()
                     trace(f"layers.{self.layer_id}.attention.index_scores", score)
                 else:
                     ci = torch.empty((b, s, 0), device=dev, dtype=torch.int32)
